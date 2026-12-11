@@ -1,0 +1,1446 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no">
+<meta name="description" content="Foldwing: a paper crane glides home across rooftops, a rainforest, a canyon and a mill, riding the air.">
+<title>Foldwing</title>
+<style>
+html,body{margin:0;height:100%;background:#14131a;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+canvas{position:fixed;left:0;top:0;display:block}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/* Foldwing: a paper crane glides home across four hand-built regions. One self-contained file, no external requests.
+   Sections: 1) PURE logic (constants, compiled maps, fixed-step flight, creatures, scoring), no DOM
+             2) audio  3) input and game state  4) rendering  5) game loop, overlays and window.__game.
+   Section 1 sits between the PURE markers so the route-check harness can load it in Node without a browser. */
+
+/*PURE-BEGIN*/
+// ---- 1a. constants (logical px and px/s) ----
+const TS = 16;                       // tile size
+const LW = 480, LH = 270;            // logical view
+const DT = 1 / 120;                  // fixed physics step (s)
+const HX = 7, HY = 4;                // crane hitbox half-extents (14 x 8)
+const FLYING = 0, PERCHED = 1;
+const ROOST = 0, TELE = 1, DIVE = 2, RET = 3;   // crow states
+const V = {
+  neutral: 85, fastAdd: 50, slowAdd: 45, diveVx: 125, accVx: 120,
+  sinkBase: 28, sinkSoak: 1.1, accVy: 200, diveSink: 190, swoopMin: 120,
+  flapVy: -165, flapCd: 0.25, flapMax: 3,
+  upDry: -110, upWet: -70, upAcc: 300, upRows: 10, upWetSoak: 60,
+  launchVy: -60, launchVx: 85, landVx: 150, turnT: 0.6, turnStick: 0.3,
+  wind: 70, gustV: 120, gustPeriod: 6, gustBlast: 1.5, gustWarn: 1,
+  rainRate: 11, dryRate: -5, lanternSoak: -35, perchDrain: -25,
+  lanternSoakR: 60, lanternFlapR: 40, lanternCd: 5,
+  inv: 0.8, creaseMax: 4, soakMax: 100,
+  crowRange: 130, crowTele: 0.5, crowMaxDive: 1.5, crowSpeed: 220, crowRet: 110, crowCd: 2.5, dodgeR: 40, crowHW: 6, crowHH: 5,
+  pebbleSpeed: 150, pebbleShadow: 0.8, pebbleCdMin: 3, pebbleCdMax: 5, pebbleHalf: 3,
+  ventPeriod: 4, ventRows: 10,
+  scorePetal: 5, scoreSeal: 250, scorePerch: 20, scoreDodge: 50, scoreClear: 300, scoreCrease: 50, scoreWin: 500
+};
+const SOLID_CH = '#PFGLpS';          // solid tiles (perches, thin lines, pebble ledges, vent caps)
+const PERCH_CH = 'PFG';              // landable tops
+const isSolid = (ch) => !!ch && SOLID_CH.indexOf(ch) >= 0;
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const approach = (v, t, d) => (v < t ? Math.min(v + d, t) : Math.max(v - d, t));
+
+// ---- 1b. seeded PRNG (mulberry32 on an integer kept in the world, so clones stay deterministic) ----
+function rnd(w) {
+  let a = (w.rng = (w.rng + 0x6d2b79f5) | 0);
+  let t = Math.imul(a ^ (a >>> 15), 1 | a);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+// ---- 1c. region metadata (maps are in MAP_ROWS below) ----
+const META = [
+  { name: 'Rooftops', numeral: 'I', gated: true, gusts: false, rainCol: '#a8c6d8',
+    hint: 'Hold → to glide faster. Tap the right side to flap. Chimneys lift.',
+    friend: { name: 'Mouse', line: 'Warm air rises off the chimneys. Glide toward the smoke.' },
+    pal: { sky0: '#f7c6a3', sky1: '#9ec9e8', far: '#b99ab0', solid: '#6c4f63', solidHi: '#8c6d82', solidDk: '#4f3a4a', perch: '#e9c9a0', perchDk: '#a9825c', vent: '#8f8a92' } },
+  { name: 'Rainforest', numeral: 'II', gated: true, gusts: false, rainCol: '#a8c6d8',
+    hint: 'Rain soaks you and drags you down. Lanterns dry you and refill a flap.',
+    friend: { name: 'Frog', line: 'Rain is heavy, but a lantern dries you fast. Never sit in a curtain.' },
+    pal: { sky0: '#2f5d50', sky1: '#9bc39b', far: '#4d7b63', solid: '#24443b', solidHi: '#3c6b5d', solidDk: '#18302a', perch: '#8fbf86', perchDk: '#5d8a58', vent: '#6f8f73' } },
+  { name: 'Canyon of Gusts', numeral: 'III', gated: true, gusts: true, rainCol: null,
+    hint: 'Watch for streaks and the whistle: a gust is coming. Wind tunnels push sideways.',
+    friend: { name: 'Fish', line: 'Wait for the streaks and the whistle. Six breaths, then the wind turns.' },
+    pal: { sky0: '#f4dcb0', sky1: '#e6a265', far: '#d98f6a', solid: '#8a4b3a', solidHi: '#a8604a', solidDk: '#6b3429', perch: '#d7a27c', perchDk: '#9a6446', vent: '#a07a60' } },
+  { name: 'The Mill', numeral: 'IV', gated: false, gusts: false, rainCol: null,
+    hint: 'Steam breathes in twos: two on, two off. Cross the window while it is open.',
+    friend: { name: 'Moth', line: 'The steam breathes in twos. Cross on the exhale.' },
+    pal: { sky0: '#3e3a5c', sky1: '#b0707a', far: '#5b4f6e', solid: '#2a2740', solidHi: '#3d3a5e', solidDk: '#1d1b2e', perch: '#6b6690', perchDk: '#403c60', vent: '#7d7aa0' } },
+];
+
+// ---- 1d. compile a region: perch runs, updraft mask, vents, lanterns, ledges, crow roosts, rain ----
+function compileRegion(i) {
+  const meta = META[i], rows = MAP_ROWS[i];
+  const H = rows.length, W = rows[0].length;
+  rows.forEach((row, r) => { if (row.length !== W) throw new Error('region ' + i + ' row ' + r + ' has width ' + row.length + ', want ' + W); });
+  const R = { ...meta, i, rows, H, W, perches: [], perchOf: new Int16Array(W * H).fill(-1), upd: new Uint8Array(W * H),
+    vents: [], lanterns: [], ledges: [], crows: [], rain: [] };
+  for (let r = 0; r < H; r++) {
+    for (let c = 0; c < W; c++) {
+      const ch = rows[r][c];
+      if (PERCH_CH.indexOf(ch) >= 0 && (c === 0 || PERCH_CH.indexOf(rows[r][c - 1]) < 0)) {
+        let c1 = c;
+        while (c1 + 1 < W && PERCH_CH.indexOf(rows[r][c1 + 1]) >= 0) c1++;
+        let friend = false, gate = false;
+        for (let k = c; k <= c1; k++) { if (rows[r][k] === 'F') friend = true; if (rows[r][k] === 'G') gate = true; }
+        R.perches.push({ c0: c, c1, r, cx: (c + c1 + 1) * 8, top: r * TS, friend, gate });
+      }
+      if (ch === 'U') {
+        for (let k = 0; k <= V.upRows; k++) for (let dc = 0; dc < 2; dc++) {
+          const rr = r - k, cc = c + dc;
+          if (rr >= 0 && cc < W && !isSolid(rows[rr][cc])) R.upd[rr * W + cc] = 1;
+        }
+      } else if (ch === 'S') {
+        R.vents.push({ c, r, ph: ((c * 5 + r * 3) % 8) * 0.5 });
+      } else if (ch === 'O') {
+        R.lanterns.push({ x: c * TS + 8, y: r * TS + 8 });
+      } else if (ch === 'p') {
+        let lr = r + 1;
+        while (lr < H && !isSolid(rows[lr][c])) lr++;
+        R.ledges.push({ c, r, land: lr });
+      } else if (ch === 'C') {
+        R.crows.push({ x: c * TS + 8, y: r * TS + 8 });
+      }
+    }
+  }
+  for (let c = 0; c < W; c++) {
+    if (rows[0][c] === 'R') {
+      let c1 = c;
+      while (c1 + 1 < W && rows[0][c1 + 1] === 'R') c1++;
+      R.rain.push([c * TS, (c1 + 1) * TS]);
+      c = c1;
+    }
+  }
+  R.perches.sort((a, b) => a.c0 - b.c0 || a.r - b.r);
+  R.perches.forEach((p, k) => { for (let c = p.c0; c <= p.c1; c++) R.perchOf[p.r * W + c] = k; });
+  return R;
+}
+const MAP_ROWS = [
+  [
+    "                                                                                                                                                                                                                            ",
+    "                                                                                                                                                                                                                            ",
+    "                                                                                                                                                                                                                            ",
+    "                                                                                                                                                                                                                            ",
+    "                                                                                                                                                                                                                            ",
+    "                                                                                                                                                                                                                            ",
+    "                                                                                                                                                                                                                            ",
+    "                                                                                                                                                                                                                            ",
+    "                                              $                                                                                                                                                                             ",
+    "                                                                                                                                                                                                                            ",
+    "                                                                                                                                                                                                      $                     ",
+    "                                                                                                                                                                                                                            ",
+    "                                                                                                                                                  ##                                                                        ",
+    "                                                                                                                                                  ##                                                                        ",
+    "                                                                                                                                                  ##                                                                        ",
+    "                                                                     C                                                C                           ##                            C                                           ",
+    "                                                              LLLLLLLLLLLLLLL                                   LLLLLLLLLLLLL                     ##                      LLLLLLLLLLLLL                                     ",
+    "                                                                                                                                                  ##                                                                        ",
+    "                                                                                          U                                                       ##                                                                        ",
+    "                                                                                          ##                                                      ##                                                                        ",
+    "                                        U          ####FF##                               ##                                                      ##                                                    U                   ",
+    "      . . . . . . . . . . . .   . . . . ##. . . . .########. . . . . . . . . .            ##               . . . . . . . . . . .    . . . . . . . ##. . .    . . . . . . . . . . .    . . . . . . . . . ##                  ",
+    "                                        ##         ########                       . . . . ##. . . . . .                                       U   ##                                                    ##                  ",
+    "                                        ##         ########                               ##                                                  ##  ##                                                    ##                  ",
+    "####PP##                  ####PP##      ##         ########                 ####PP##      ##                                                  ##  ##                                    ####PP##        ######GG##          ",
+    "########                  ########      ##         ########                 ########      ##         ####PP##                                 ##  ##            ####PP##                ########        ##########          ",
+    "########                  ########      ##         ########                 ########      ##         ########                                 ##  ##            ########                ########        ##########          ",
+    "########                  ########      ##         ########                 ########      ##         ########                                 ##  ##            ########                ########        ##########          ",
+    "########                  ########      ##         ########                 ########      ##         ########                                 ##  ##            ########                ########        ##########          ",
+    "########                  ########      ##         ########                 ########      ##         ########                                 ##  ##            ########                ########        ##########          ",
+    "########                  ########      ##         ########                 ########      ##         ########        $        ####PP##        ##  ##            ########                ########        ##########          ",
+    "########                  ########      ##         ########                 ########      ##         ########                 ########        ##  ##            ########                ########        ##########          ",
+    "########                  ########      ##         ########                 ########      ##         ########                 ########        ##  ##            ########                ########        ##########          ",
+    "############################################################################################################################################################################################################################"
+  ],
+  [
+    "  ##  RRRRRRRRRRRRRRRRRRRRRRRRR  ##  RRRRRRRRRRRRRRRRRRRRRRRRR  ##  RRRRRRRRRRRRRRRRRRRRRRRRR  ##  RRRRRRRRRRRRRRRRRRRRRRRRR  ##  RRRRRRRRRRRRRRRRRRRRRRRRR  ##  RRRRRRRRRRRRRRRRRRRRRRRRR  ##  RRRRRRRRRRRRRRRRRRRRRRRRR  ##   ",
+    "  ##                             ##                             ##                             ##                             ##                             ##                             ##                             ##   ",
+    "  ##                             ##                             ##                             ##                             ##                             ##                             ##                             ##   ",
+    "  ##                             ##                             ##                             ##                             ##                             ##                             ##                             ##   ",
+    "                                                                                                                                                                                                                                ",
+    "                                                                                                                                                                                                                                ",
+    "                                                                                                                                                                                                                                ",
+    "                                                                                                                                                                                                                                ",
+    "                                                                                                                                                                                                                                ",
+    "                                              $                                                                                               $                                                                                 ",
+    "                                                                                                                                                                                                                                ",
+    "                                                                                                                                                                                                                                ",
+    "                                                C                                                                                           C                                 C                                                 ",
+    "                    ^^                      LLLLLLLLL                     ^^                            C                             ^^LLLLLLLLL                         LLLLLLLLL                                             ",
+    "                                                                                                    LLLLLLLLL                                                                                                                   ",
+    "                                                                                                                                                                                                                                ",
+    "                                                                                                                                                                                                                                ",
+    "   O                              O                              O                              O                              O                              O                              O                              O   ",
+    "                                                                                                                                                                                                                                ",
+    "      . . . . . . . . . . . .                                                                                             . . . . . . . . . . . . . .                                 . . . . . . . . . . . .                   ",
+    "                                . . . . . . . . . . . . . .                                 . . . . . . . . . . . . . .                                 . . . . . . . . . . . . . .                                             ",
+    "  PP                                                          . . . . . . . . . . . . . .                                     PP                                                                                                ",
+    "  ##                                                            FF                                                            ##                                                            PP                             GG   ",
+    "  ##                                                            ##                                                            ##                                                            ##                             ##   ",
+    "  ##                                                            ##                                                            ##                                                            ##                             ##   ",
+    "  ##                                                            ##                                                            ##                                                            ##                             ##   ",
+    "  ##                                                            ##                                                            ##                                                            ##                             ##   ",
+    "  ##                                                            ##                              $                             ##                                                            ##                             ##   ",
+    "  ##                                                            ##                                                            ##                                                            ##                             ##   ",
+    "  ##                             U            U                 ##                             U          U                   ##                             U        U                     ##                             ##   ",
+    "  ##                                                            ##                                                            ##                                                            ##                             ##   ",
+    "~~##~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~##~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~##~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~##~~~~~~~~~~~~~~~~~~~~~~~~~~~~~##~~~",
+    "~~##~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~##~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~##~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~##~~~~~~~~~~~~~~~~~~~~~~~~~~~~~##~~~",
+    "################################################################################################################################################################################################################################"
+  ],
+  [
+    "                                                                                                                                                                                    ",
+    "                                                                                                                                                                                    ",
+    "                                                                                                                                                                                    ",
+    "                                                                                                                                                                                    ",
+    "                                                                                                                                                                                    ",
+    "                                                                                                                                                                                    ",
+    "    LLL                                           p                                                                   p                                                             ",
+    "                                                                      LLL                                                                                                           ",
+    "                    $                LLL                                          C                                                                 C                               ",
+    "                                                                              LLLLLLLLL                                                 LLL     LLLLLLLLL                           ",
+    "                                                                                                       LLL                                                                          ",
+    "                                                                                            $                                                               $            LLL        ",
+    "                                                                                                                                                                                    ",
+    "    . . . . . . . . .                                                                   . . . . . . . . . . . . . . . .                                                             ",
+    "                          . . . . . . . . . . . . . . . . .   . . . . . . . . .                                               . . . . . . . . . . . . . . . .   . . . . . . . . .   ",
+    "                                                                                                                                                                                    ",
+    "  PP                                                                                #####                       #############                                                       ",
+    "  ##                                        #################       PP              <<<<<                       >>>>>>>>>>>>>                                                       ",
+    "  ##                               PP       >>>>>>>>>>>>>>>>>       ##              <<<<<                       >>>>>>>>>>>>>                                                       ",
+    "######                             ##       >>>>>>>>>>>>>>>>>       ##              <<<<<                       >>>>>>>>>>>>>         PP                                            ",
+    "######                             ##       >>>>>>>>>>>>>>>>>     ######            #####            PP         #############         ##                                            ",
+    "######                           ######     ################# U U ######                  U U U      ##                               ##                U U U                       ",
+    "######                   U U U   ######                           ######                             ##   U U U                     ######                                          ",
+    "######                           ######                           ######                           ######                 U U U     ######                 U U U       GG           ",
+    "######                           ######                           ######                   U U U   ######                           ######                             ##           ",
+    "######                           ######                           ######                           ######                           ######                             ##           ",
+    "######                           ######                           ######                           ######                           ######                           ######         ",
+    "######                           ######                           ######                           ######                           ######                           ######         ",
+    "######                           ######                           ######                           ######                           ######                           ######         ",
+    "######                           ######                           ######                           ######                           ######                           ######         ",
+    "######                           ######                           ######                           ######                           ######                           ######         ",
+    "######                           ######                           ######                           ######                           ######                           ######         ",
+    "######                           ######                           ######                           ######                           ######                           ######         ",
+    "####################################################################################################################################################################################"
+  ],
+  [
+    "                                                                                                                HHH#####",
+    "                                                                                                                HHH#####",
+    "                                                                                                                ########",
+    "                    #####################                                                               C       ########",
+    "                        U     U     U                                                                           ########",
+    "                                                                                                                ########",
+    "                                                                                                                ########",
+    "                                                                                                                ########",
+    "                                                                                                                ########",
+    "                                                                                                                ########",
+    "                                                                                        ######PP#               ########",
+    "                                                                                        #########               ########",
+    "                                                        $                               #########               ########",
+    "                                                                             C      $   #########               ########",
+    "                                                                          LLLLLLL       #########            U  ########",
+    "                                                                                        #########               ########",
+    "                                                                                  . . . #########        U      ########",
+    "                                  . . . . . . .       . . . . . . . . . . .         S   ######### . . . . . .   ########",
+    "                                                                                  ##### #########               ########",
+    "                                 U                                                ##### #########  U            ########",
+    "                                                                                  ##### #########               ########",
+    "      . . . . . . . . . . .                                                       ##### #########               ########",
+    "                            ####PP##                                              ##### #########               ########",
+    "                      S     ########                                              ##### #########               ########",
+    "####PP##            #####   ########                        ####FF##              ##### #########               ########",
+    "########            #####   ########                  S     ########              ##### #########               ########",
+    "########            #####   ########                #####   ########              ##### #########               ########",
+    "########            #####   ########                #####   ########              ##### #########       $       ########",
+    "########            #####   ########                #####   ########              ##### #########               ########",
+    "########            #####   ########                #####   ########              ##### #########               ########",
+    "########            #####   ########                #####   ########              ##### #########               ########",
+    "########            #####   ########                #####   ########              ##### #########               ########",
+    "########            #####   ########                #####   ########              ##### #########               ########",
+    "########################################################################################################################"
+  ]
+];
+const REG = [0, 1, 2, 3].map(compileRegion);
+
+// ---- 1e. world ----
+function tileCh(R, c, r) {
+  if (c < 0 || r < 0 || c >= R.W || r >= R.H) return ' ';
+  return R.rows[r][c];
+}
+const SC = new Int32Array(16), SR = new Int32Array(16);
+const SCH = new Array(16);
+let SN = 0;
+// Fills SC/SR/SCH with every non-air cell overlapping the box (hw, hh) grown by pad. Returns the count.
+function scanBox(w, x, y, hw, hh, pad) {
+  const R = w.R, W = R.W, H = R.H;
+  const c0 = Math.max(0, Math.floor((x - hw - pad) / TS)), c1 = Math.min(W - 1, Math.floor((x + hw + pad - 1e-6) / TS));
+  const r0 = Math.max(0, Math.floor((y - hh - pad) / TS)), r1 = Math.min(H - 1, Math.floor((y + hh + pad - 1e-6) / TS));
+  let n = 0;
+  for (let r = r0; r <= r1; r++) {
+    const row = R.rows[r];
+    for (let c = c0; c <= c1; c++) {
+      const ch = row[c];
+      if (ch !== ' ') { SC[n] = c; SR[n] = r; SCH[n] = ch; n++; }
+    }
+  }
+  SN = n;
+  return n;
+}
+function makeWorld(ri, seed, carry) {
+  const R = REG[ri];
+  const w = {
+    ri, R, t: 0, rng: (seed >>> 0) || 1, ev: [],
+    dead: false, won: false, exit: false, hits: 0,
+    score: carry.score | 0, seals: 0, petals: 0, got: [],
+    visited: R.perches.map(() => false), chk: 0,
+    lcd: R.lanterns.map(() => 0),
+    crows: R.crows.map((o) => ({ hx: o.x, hy: o.y, x: o.x, y: o.y, st: ROOST, tm: 0, tx: 0, ty: 0, cd: 0, dodged: false })),
+    pcd: [], peb: [], gph: 0, gpar: 0, gw: -1, gb: -1,
+    c: { x: 0, y: 0, vx: 0, vy: 0, soak: 0, flaps: V.flapMax, creases: carry.creases == null ? V.creaseMax : carry.creases,
+      dir: 1, st: PERCHED, pi: 0, cd: 0, inv: 0, back: 0, pdive: false },
+  };
+  w.gph = 1.5 + rnd(w) * 4.5;            // first gust lands 1.5-6 s in (seed-dependent)
+  w.gpar = rnd(w) < 0.5 ? 0 : 1;        // which way the first gust blows
+  for (const o of w.crows) o.cd = rnd(w) * 2;
+  w.pcd = R.ledges.map(() => 0.5 + rnd(w) * 3);
+  w.visited[0] = true;
+  respawn(w);
+  w.ev.length = 0;
+  return w;
+}
+function cloneW(w) {
+  return { ...w, ev: [], got: w.got.slice(), visited: w.visited.slice(), lcd: w.lcd.slice(),
+    crows: w.crows.map((o) => ({ ...o })), pcd: w.pcd.slice(), peb: w.peb.map((p) => ({ ...p })), c: { ...w.c } };
+}
+
+// ---- 1f. environment queries ----
+function inRain(R, x) {
+  for (const [a, b] of R.rain) if (x >= a && x < b) return true;
+  return false;
+}
+function updraftAt(w) {
+  const R = w.R, c = w.c;
+  const col = Math.floor(c.x / TS), row = Math.floor(c.y / TS);
+  if (col < 0 || row < 0 || col >= R.W || row >= R.H) return false;
+  if (R.upd[row * R.W + col]) return true;
+  for (const v of R.vents) {
+    if ((col === v.c || col === v.c + 1) && row >= v.r - V.ventRows && row < v.r) {
+      if ((w.t + v.ph) % V.ventPeriod < V.ventPeriod / 2) return true;
+    }
+  }
+  return false;
+}
+function tunnelDir(w) {
+  const ch = tileCh(w.R, Math.floor(w.c.x / TS), Math.floor(w.c.y / TS));
+  return ch === '>' ? 1 : ch === '<' ? -1 : 0;
+}
+// Gust schedule: every 6 s, a 1 s warning then a 1.5 s blast. Returns {warn, sign, k} or null. sign +1 = down.
+function gustAt(w) {
+  if (!w.R.gusts) return null;
+  const P = V.gustPeriod, t = w.t;
+  const k0 = Math.max(0, Math.floor((t - w.gph + V.gustWarn) / P));
+  for (let k = k0; k <= k0 + 1; k++) {
+    const T = w.gph + k * P, sign = ((k + w.gpar) & 1) ? 1 : -1;
+    if (t >= T - V.gustWarn && t < T) return { warn: true, sign, k };
+    if (t >= T && t < T + V.gustBlast) return { warn: false, sign, k };
+  }
+  return null;
+}
+
+// ---- 1g. crane events: hurt, bonk, landing, respawn ----
+function hurt(w, why) {
+  const c = w.c;
+  if (c.inv > 0) return false;
+  c.creases -= 1;
+  c.inv = V.inv;
+  w.hits++;
+  w.ev.push('hurt');
+  if (c.creases <= 0) { c.creases = 0; w.dead = true; w.ev.push('torn'); }
+  return true;
+}
+function bonk(w) { w.ev.push('bonk'); hurt(w, 'bonk'); }
+function respawn(w) {
+  const P = w.R.perches[w.chk], c = w.c;
+  c.st = PERCHED; c.pi = w.chk; c.x = P.cx; c.y = P.top - HY;
+  c.vx = 0; c.vy = 0; c.flaps = V.flapMax; c.soak = 0; c.pdive = false; c.back = 0;
+  w.ev.push('respawn');
+}
+function land(w, pi) {
+  const P = w.R.perches[pi], c = w.c;
+  c.st = PERCHED; c.pi = pi; c.x = P.cx; c.y = P.top - HY;
+  c.vx = 0; c.vy = 0; c.flaps = V.flapMax; c.pdive = false; c.back = 0;
+  w.chk = pi;
+  if (!w.visited[pi]) {
+    w.visited[pi] = true;
+    w.score += V.scorePerch;
+    c.creases = Math.min(V.creaseMax, c.creases + 1);
+    w.ev.push('land1');
+  } else {
+    w.ev.push('land');
+  }
+  if (P.gate) w.ev.push('tortoise');
+  if (P.friend) w.ev.push('friend');
+}
+function launchFlap(w) {
+  const c = w.c;
+  c.st = FLYING; c.flaps--; c.vy = V.flapVy; c.cd = V.flapCd; c.vx = c.dir * 40;
+  w.ev.push('flap');
+}
+
+// ---- 1h. flight step (one physics tick while flying) ----
+// Returns true if the crane flapped this tick.
+function flightStep(w, s, dive, flapReq) {
+  const R = w.R, c = w.c, dt = DT;
+  const rel = s * c.dir;
+  let flapped = false;
+  // holding against the facing direction for long enough turns the crane round
+  if (rel < -V.turnStick) {
+    c.back += dt;
+    if (c.back >= V.turnT) { c.dir = -c.dir; c.back = 0; w.ev.push('turn'); }
+  } else {
+    c.back = 0;
+  }
+  if (flapReq && c.flaps > 0 && c.cd <= 0) {
+    c.flaps--; c.vy = V.flapVy; c.cd = V.flapCd; flapped = true; w.ev.push('flap');
+  }
+  if (c.pdive && !dive && c.vy > V.swoopMin) { c.vy = -0.5 * c.vy; w.ev.push('swoop'); }
+  c.pdive = dive;
+  // horizontal: target speed from input (relative to facing), approach at 120 px/s^2
+  let tr = rel > 0 ? V.neutral + V.fastAdd * rel : V.neutral + V.slowAdd * rel;
+  if (dive) tr = V.diveVx;
+  c.vx = approach(c.vx, c.dir * tr, V.accVx * dt);
+  // vertical: updraft > dive > glide sink (sink grows with soak)
+  const up = updraftAt(w);
+  let tvy, acc = V.accVy;
+  if (up) { tvy = c.soak > V.upWetSoak ? V.upWet : V.upDry; acc = V.upAcc; }
+  else if (dive) tvy = V.diveSink;
+  else tvy = V.sinkBase + V.sinkSoak * c.soak;
+  c.vy = approach(c.vy, tvy, acc * dt);
+  // external air: wind tunnels (added to vx) and gusts (added to vy)
+  const g = gustAt(w);
+  let ey = 0;
+  if (g) {
+    if (g.warn) { if (w.gw !== g.k) { w.gw = g.k; w.ev.push('warn'); } }
+    else { ey = g.sign * V.gustV; if (w.gb !== g.k) { w.gb = g.k; w.ev.push('blast'); } }
+  }
+  const vxe = c.vx + tunnelDir(w) * V.wind, vye = c.vy + ey;
+
+  // x: move, then push out of solids (bonk)
+  c.x += vxe * dt;
+  if (scanBox(w, c.x, c.y, HX, HY, 0)) {
+    const right = vxe >= 0;
+    let edge = right ? Infinity : -Infinity, hit = false;
+    for (let i = 0; i < SN; i++) {
+      if (!isSolid(SCH[i])) continue;
+      hit = true;
+      if (right) edge = Math.min(edge, SC[i] * TS - HX);
+      else edge = Math.max(edge, (SC[i] + 1) * TS + HX);
+    }
+    if (hit) { c.x = edge; c.vx = -0.5 * c.vx; bonk(w); }
+  }
+  // y: landing on a perch from above, otherwise bonk
+  const py = c.y;
+  c.y += vye * dt;
+  if (scanBox(w, c.x, c.y, HX, HY, 0)) {
+    let top = Infinity, bot = -Infinity, nsol = 0;
+    for (let i = 0; i < SN; i++) {
+      if (!isSolid(SCH[i])) continue;
+      nsol++;
+      top = Math.min(top, SR[i] * TS);
+      bot = Math.max(bot, (SR[i] + 1) * TS);
+    }
+    if (nsol) {
+      // landing: the crane's centre must be over a perch tile on the top row; same-row '#' neighbours are landable too
+      const cc = Math.floor(c.x / TS), tr = Math.round(top / TS);
+      const pi = (cc >= 0 && cc < R.W && tr >= 0 && tr < R.H) ? R.perchOf[tr * R.W + cc] : -1;
+      let landOk = pi >= 0;
+      for (let i = 0; i < SN && landOk; i++) {
+        if (!isSolid(SCH[i]) || SR[i] * TS !== top) continue;
+        if (PERCH_CH.indexOf(SCH[i]) < 0 && SCH[i] !== '#') landOk = false;
+      }
+      if (vye > 0 && landOk && c.vy > 0 && Math.abs(c.vx) < V.landVx && py + HY <= top + 0.5) {
+        land(w, pi);
+        return flapped;
+      }
+      if (vye > 0) c.y = top - HY; else c.y = bot + HY;
+      c.vy = -0.5 * c.vy;
+      bonk(w);
+    }
+  }
+  // region edges: top clamps, left clamps, right edge is the gate, falling below the floor costs a crease
+  if (c.x < HX) { c.x = HX; if (c.vx < 0) c.vx = 0; }
+  if (c.y < HY) { c.y = HY; if (c.vy < 0) c.vy = 0; }
+  if (c.x - HX > R.W * TS) {
+    if (R.gated && w.seals >= 2) { w.exit = true; return flapped; }
+    if (R.gated) w.ev.push('gate');
+    c.x = R.W * TS - HX - 1;
+    c.vx = -30;
+  }
+  if (c.y > R.H * TS + 12) {
+    hurt(w, 'fall');
+    if (!w.dead) respawn(w);
+    return flapped;
+  }
+  // water and thorns
+  if (scanBox(w, c.x, c.y, HX, HY, 0)) {
+    let water = false, thorn = false;
+    for (let i = 0; i < SN; i++) { if (SCH[i] === '~') water = true; else if (SCH[i] === '^') thorn = true; }
+    if (water) {
+      w.ev.push('splash');
+      hurt(w, 'water');
+      if (!w.dead) respawn(w);
+      return flapped;
+    }
+    if (thorn) hurt(w, 'thorn');
+  }
+  // pickups (a little generous: 3 px)
+  if (scanBox(w, c.x, c.y, HX, HY, 3)) {
+    for (let i = 0; i < SN; i++) {
+      const ch = SCH[i], idx = SR[i] * R.W + SC[i];
+      if (ch === '.' && w.got.indexOf(idx) < 0) {
+        w.got.push(idx); w.petals++; w.score += V.scorePetal; w.ev.push('petal');
+      } else if (ch === '$' && w.got.indexOf(idx) < 0) {
+        w.got.push(idx); w.seals++; w.score += V.scoreSeal; w.ev.push('seal');
+      } else if (ch === 'H' && !w.won) {
+        w.won = true; w.ev.push('win');
+      }
+    }
+  }
+  // lanterns: flap refill (40 px, once per lantern per 5 s) and glow (60 px)
+  let near = false;
+  for (let i = 0; i < R.lanterns.length; i++) {
+    const L = R.lanterns[i], dx = c.x - L.x, dy = c.y - L.y, d2 = dx * dx + dy * dy;
+    if (d2 < V.lanternSoakR * V.lanternSoakR) near = true;
+    if (d2 < V.lanternFlapR * V.lanternFlapR && w.lcd[i] <= 0 && c.flaps < V.flapMax) {
+      c.flaps++; w.lcd[i] = V.lanternCd; w.ev.push('lantern');
+    }
+  }
+  // soak: lantern glow dries, rain wets, otherwise dries slowly
+  const rate = near ? V.lanternSoak : (inRain(R, c.x) ? V.rainRate : V.dryRate);
+  c.soak = clamp(c.soak + rate * dt, 0, V.soakMax);
+  return flapped;
+}
+
+// ---- 1i. creatures: crows (telegraph, dive, return), pebbles (ledge drops with shadows) ----
+function crowsTick(w, canHurt, flapped) {
+  const c = w.c, dt = DT;
+  for (const o of w.crows) {
+    if (o.st === ROOST) {
+      if (o.cd > 0) o.cd -= dt;
+      else if (canHurt && Math.abs(c.x - o.hx) < V.crowRange && c.y > o.hy + 6) {
+        o.st = TELE; o.tm = V.crowTele; w.ev.push('caw');
+      }
+    } else if (o.st === TELE) {
+      o.tm -= dt;
+      if (o.tm <= 0) { o.st = DIVE; o.tx = c.x; o.ty = c.y; o.tm = V.crowMaxDive; o.dodged = false; w.ev.push('dive'); }
+    } else if (o.st === DIVE) {
+      const dx = o.tx - o.x, dy = o.ty - o.y, d = Math.hypot(dx, dy), step = V.crowSpeed * dt;
+      o.tm -= dt;
+      if (d <= step || o.tm <= 0) { o.x = o.tx; o.y = o.ty; o.st = RET; }
+      else { o.x += (dx / d) * step; o.y += (dy / d) * step; }
+      if (canHurt && flapped && !o.dodged && Math.hypot(c.x - o.x, c.y - o.y) < V.dodgeR) {
+        o.dodged = true; w.score += V.scoreDodge; w.ev.push('dodge');
+      }
+      if (canHurt && Math.abs(c.x - o.x) < HX + V.crowHW && Math.abs(c.y - o.y) < HY + V.crowHH) {
+        hurt(w, 'crow'); w.ev.push('hit'); o.st = RET;
+      }
+    } else {
+      const dx = o.hx - o.x, dy = o.hy - o.y, d = Math.hypot(dx, dy), step = V.crowRet * dt;
+      if (d <= step) { o.x = o.hx; o.y = o.hy; o.st = ROOST; o.cd = V.crowCd; }
+      else { o.x += (dx / d) * step; o.y += (dy / d) * step; }
+    }
+  }
+}
+function pebblesTick(w, canHurt) {
+  const R = w.R, c = w.c;
+  for (let i = 0; i < R.ledges.length; i++) {
+    const L = R.ledges[i];
+    w.pcd[i] -= DT;
+    if (w.pcd[i] <= 0) {
+      w.pcd[i] = V.pebbleCdMin + rnd(w) * (V.pebbleCdMax - V.pebbleCdMin);
+      if (!isSolid(tileCh(R, L.c, L.r + 1)) && tileCh(R, L.c, L.r + 1) !== '~') {
+        w.peb.push({ x: L.c * TS + 8, y: (L.r + 1) * TS + 8 });
+        w.ev.push('pebble');
+      }
+    }
+  }
+  for (let j = w.peb.length - 1; j >= 0; j--) {
+    const p = w.peb[j];
+    p.y += V.pebbleSpeed * DT;
+    const ch = tileCh(R, Math.floor(p.x / TS), Math.floor(p.y / TS));
+    if (isSolid(ch) || p.y > R.H * TS) {
+      if (isSolid(ch)) w.ev.push('thud');
+      w.peb.splice(j, 1);
+      continue;
+    }
+    if (canHurt && Math.abs(c.x - p.x) < HX + V.pebbleHalf && Math.abs(c.y - p.y) < HY + V.pebbleHalf) {
+      hurt(w, 'pebble');
+      w.peb.splice(j, 1);
+    }
+  }
+}
+
+// ---- 1j. one fixed tick of the whole world ----
+function tick(w, inp) {
+  const c = w.c, dt = DT;
+  w.t += dt;
+  if (c.cd > 0) c.cd -= dt;
+  if (c.inv > 0) c.inv -= dt;
+  for (let i = 0; i < w.lcd.length; i++) if (w.lcd[i] > 0) w.lcd[i] -= dt;
+  const s = inp.s || 0, dive = !!inp.dive, flapReq = !!inp.flap;
+  let flapped = false;
+  if (c.st === PERCHED) {
+    // launch: flap spends a flap, forward input glides off with the neutral speed
+    if (flapReq && c.flaps > 0) { launchFlap(w); flapped = true; }
+    else if (s * c.dir > V.turnStick) { c.st = FLYING; c.vx = c.dir * V.launchVx; c.vy = V.launchVy; w.ev.push('launch'); }
+    if (c.st === PERCHED) c.soak = clamp(c.soak + V.perchDrain * dt, 0, V.soakMax);
+    c.pdive = false; c.back = 0;
+  } else {
+    flapped = flightStep(w, s, dive, flapReq);
+  }
+  crowsTick(w, c.st === FLYING, flapped);
+  pebblesTick(w, c.st === FLYING);
+}
+/*PURE-END*/
+
+// ==== 2. audio (WebAudio synthesis, created on the first input, muted until then) ====
+const SND = {
+  ctx: null, master: null, buf: null, windG: null, rainG: null, muted: false, failed: false,
+  init() {
+    if (this.ctx || this.failed) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) { this.failed = true; return; }
+      const ctx = new AC();
+      this.ctx = ctx;
+      this.master = ctx.createGain();
+      this.master.gain.value = this.muted ? 0 : 0.6;
+      this.master.connect(ctx.destination);
+      const n = ctx.sampleRate * 2, b = ctx.createBuffer(1, n, ctx.sampleRate), d = b.getChannelData(0);
+      for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+      this.buf = b;
+      // looping beds: glide wind and rain (gains follow the game state every frame)
+      this.windG = this.loop('bandpass', 500, 0);
+      this.rainG = this.loop('highpass', 1400, 0);
+    } catch (e) { this.ctx = null; this.failed = true; }
+  },
+  ok() { return this.ctx && this.ctx.state !== 'closed'; },
+  loop(type, f, g0) {
+    const ctx = this.ctx, src = ctx.createBufferSource();
+    src.buffer = this.buf; src.loop = true;
+    const flt = ctx.createBiquadFilter(); flt.type = type; flt.frequency.value = f;
+    const g = ctx.createGain(); g.gain.value = g0;
+    src.connect(flt); flt.connect(g); g.connect(this.master);
+    src.start();
+    return g;
+  },
+  noise(dur, vol, type, f0, f1) {
+    if (!this.ok()) return;
+    const ctx = this.ctx, t = ctx.currentTime;
+    const src = ctx.createBufferSource(); src.buffer = this.buf;
+    const flt = ctx.createBiquadFilter(); flt.type = type; flt.frequency.setValueAtTime(f0, t);
+    if (f1) flt.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = ctx.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(flt); flt.connect(g); g.connect(this.master);
+    src.start(t, Math.random() * 1.5); src.stop(t + dur + 0.05);
+  },
+  tone(type, f0, f1, dur, vol, delay) {
+    if (!this.ok()) return;
+    const ctx = this.ctx, t = ctx.currentTime + (delay || 0);
+    const o = ctx.createOscillator(); o.type = type;
+    o.frequency.setValueAtTime(f0, t);
+    if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t); o.stop(t + dur + 0.05);
+  },
+  bell() { [523.25, 659.25, 783.99].forEach((f, i) => this.tone('sine', f, f, 1.8, 0.16 - i * 0.03, i * 0.02)); },
+  pluck(i) { const r = [1, 9 / 8, 5 / 4, 3 / 2, 5 / 3, 2][i % 6]; this.tone('triangle', 523.25 * r, 523.25 * r, 0.35, 0.22); },
+  setBeds(windLevel, rainLevel) {
+    if (!this.ok()) return;
+    const t = this.ctx.currentTime;
+    this.windG.gain.setTargetAtTime(this.muted ? 0 : windLevel, t, 0.08);
+    this.rainG.gain.setTargetAtTime(this.muted ? 0 : rainLevel, t, 0.1);
+  },
+  toggleMute() {
+    this.muted = !this.muted;
+    if (this.master) this.master.gain.setTargetAtTime(this.muted ? 0 : 0.6, this.ctx.currentTime, 0.05);
+  },
+};
+
+// ==== 3. game state and input ====
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let VW = 0, VH = 0, DPR = 1, SCALE = 1, OX = 0, OY = 0, FS = 1;
+// fonts are written in logical px; below SCALE 1 they grow by 1/SCALE so they stay readable on small screens
+function F(font) { return FS === 1 ? font : font.replace(/(\d+(?:\.\d+)?)px/, (m, n) => (parseFloat(n) * FS).toFixed(2) + 'px'); }
+const G = {
+  state: 'title', w: null, ri: 0, seed: 1, carry: { score: 0, creases: V.creaseMax, time: 0, petals: 0, seals: 0 },
+  best: 0, card: 0, endT: 0, hitstop: 0, shake: 0, acc: 0, held: new Set(), flapQ: false, ptr: new Map(),
+  toast: null, parts: [], btns: [], pauseBtn: { x: LW - 24, y: 6, w: 18, h: 18 }, bubble: null, cam: { x: 0, y: 0 },
+  talked: -1, wob: 0, streak: 0, wingT: 0, time: 0,
+};
+const BEST_KEY = 'foldwing.best';
+function loadBest() { try { return Number(localStorage.getItem(BEST_KEY)) || 0; } catch (e) { return 0; } }
+function saveBest(v) { try { localStorage.setItem(BEST_KEY, String(v)); } catch (e) { /* storage blocked */ } }
+G.best = loadBest();
+
+function layout() {
+  VW = window.innerWidth; VH = window.innerHeight; DPR = window.devicePixelRatio || 1;
+  cv.style.width = VW + 'px'; cv.style.height = VH + 'px';
+  cv.width = Math.round(VW * DPR); cv.height = Math.round(VH * DPR);
+  SCALE = Math.min(VW / LW, VH / LH); OX = (VW - LW * SCALE) / 2; OY = (VH - LH * SCALE) / 2;
+  FS = SCALE < 1 ? 1 / SCALE : 1;
+}
+// pause hit area: at least 44 CSS px square in the top-right corner, whatever the scale
+function pauseHit() { const s = 44 / SCALE; return { x: LW - s, y: 0, w: s, h: s }; }
+function toLogical(x, y) { return { x: (x - OX) / SCALE, y: (y - OY) / SCALE }; }
+function inRect(p, r) { return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h; }
+
+function showToast(text, secs) { G.toast = { text, t: secs || 3.5 }; }
+function newGame() {
+  G.carry = { score: 0, creases: V.creaseMax, time: 0, petals: 0, seals: 0 };
+  G.seed = (Math.random() * 4294967295) >>> 0 || 1;
+  startRegion(0);
+}
+function startRegion(ri) {
+  G.ri = ri;
+  G.w = makeWorld(ri, (G.seed + ri * 7919) >>> 0 || 1, G.carry);
+  G.state = 'card'; G.card = 1.6; G.talked = -1; G.toast = null;
+  G.cam = camTarget(true);
+  G.parts.length = 0;
+}
+function camTarget() {
+  const w = G.w, c = w.c, W = w.R.W * TS, H = w.R.H * TS;
+  return { x: clamp(c.x + 60 * c.dir - LW / 2, 0, W - LW), y: clamp(c.y - LH / 2 + 24, 0, H - LH) };
+}
+function togglePause() {
+  if (G.state === 'play') { G.state = 'pause'; G.flapQ = false; }
+  else if (G.state === 'pause') G.state = 'play';
+}
+function talk() {
+  const w = G.w; if (!w || w.c.st !== PERCHED) return;
+  const P = w.R.perches[w.c.pi];
+  if (!P.friend) return;
+  G.talked = w.c.pi;
+  showToast(w.R.friend.name + ': ' + w.R.friend.line, 5);
+}
+function gameOver() {
+  G.state = 'over'; G.endT = 0; G.toast = null;
+  const total = G.w.score;
+  if (total > G.best) { G.best = total; saveBest(G.best); }
+}
+function regionDone(bonusW) {
+  const w = G.w;
+  w.score += V.scoreClear + V.scoreCrease * 2 * w.c.creases;
+  return { score: w.score + bonusW, creases: w.c.creases, time: G.carry.time + w.t,
+    petals: G.carry.petals + w.petals, seals: G.carry.seals + w.seals };
+}
+function clearRegion() {
+  const ri = G.ri;
+  G.carry = regionDone(0);
+  startRegion(ri + 1);
+}
+function winRegion() {
+  G.carry = regionDone(V.scoreWin);
+  G.w.score = G.carry.score;
+  G.state = 'win'; G.endT = 0;
+  if (G.carry.score > G.best) { G.best = G.carry.score; saveBest(G.best); }
+}
+
+// Events from the world become sound, shake, particles and messages.
+function handleEvents() {
+  const w = G.w;
+  for (const e of w.ev) {
+    const c = w.c;
+    switch (e) {
+      case 'flap': SND.noise(0.18, 0.22, 'bandpass', 420, 1500); spawnRing(c.x, c.y); G.wingT = 0.22; break;
+      case 'launch': SND.noise(0.12, 0.1, 'bandpass', 300, 900); break;
+      case 'swoop': SND.noise(0.25, 0.12, 'highpass', 900, 2600); break;
+      case 'turn': SND.noise(0.2, 0.12, 'bandpass', 1100, 300); break;
+      case 'land': SND.tone('sine', 520, 660, 0.14, 0.18); break;
+      case 'land1': SND.tone('sine', 660, 990, 0.3, 0.2); SND.tone('triangle', 990, 1320, 0.3, 0.1, 0.05); spawnText(c.x, c.y - 10, '+20'); break;
+      case 'friend': break;
+      case 'tortoise': showToast(w.seals >= 2 ? 'Gatekeeper: Two seals. Go on, little crane.' : 'Gatekeeper: Two seals to pass, little crane.', 4); break;
+      case 'petal': SND.pluck(G.streak++ % 6); spawnSpark(c.x, c.y, '#f6b6c8', 3); break;
+      case 'seal': SND.bell(); spawnText(c.x, c.y - 12, '+250', '#e05a4a'); shake(2); break;
+      case 'bonk': SND.noise(0.12, 0.3, 'lowpass', 1200, 300); SND.tone('sine', 120, 50, 0.15, 0.25); shake(3); break;
+      case 'hurt': SND.tone('sawtooth', 320, 120, 0.3, 0.12); shake(4); spawnSpark(c.x, c.y, '#f6f3ea', 8); break;
+      case 'hit': SND.tone('sawtooth', 500, 180, 0.25, 0.14); G.hitstop = 0.06; shake(5); break;
+      case 'caw': SND.tone('sawtooth', 620, 300, 0.3, 0.14); break;
+      case 'dive': SND.noise(0.2, 0.08, 'bandpass', 1400, 700); break;
+      case 'dodge': SND.noise(0.12, 0.15, 'highpass', 2000); spawnText(c.x, c.y - 12, 'dodge +50', '#f6f3ea'); break;
+      case 'warn': SND.tone('sine', 900, 300, 0.9, 0.15); break;
+      case 'blast': SND.noise(1.5, 0.3, 'bandpass', 300, 600); shake(4); break;
+      case 'pebble': SND.tone('sine', 1400, 800, 0.05, 0.05); break;
+      case 'thud': SND.tone('sine', 90, 50, 0.12, 0.3); break;
+      case 'splash': SND.noise(0.4, 0.3, 'bandpass', 800, 300); spawnDrops(c.x, c.y); break;
+      case 'lantern': SND.tone('sine', 880, 1320, 0.2, 0.1); spawnSpark(c.x, c.y, '#ffcf73', 6); break;
+      case 'gate': SND.tone('sine', 140, 120, 0.7, 0.3); showToast('Two seals to pass, little crane.', 3); break;
+      case 'win': [523, 659, 784, 1046].forEach((f, i) => SND.tone('triangle', f, f, 0.3, 0.2, i * 0.12)); break;
+      case 'torn': SND.tone('sawtooth', 392, 196, 0.7, 0.2); break;
+      case 'fall': SND.tone('sine', 200, 60, 0.3, 0.2); break;
+      default: break;
+    }
+  }
+  w.ev.length = 0;
+}
+// Events that also need the world state (friend bubble and gate text) are read from the perch each frame.
+
+// ==== 4. input ====
+const LEFT_KEYS = ['ArrowLeft', 'KeyA'], RIGHT_KEYS = ['ArrowRight', 'KeyD'];
+const DIVE_KEYS = ['ArrowDown', 'KeyS', 'KeyX'], FLAP_KEYS = ['Space', 'ArrowUp', 'KeyW', 'KeyZ'];
+function readInput() {
+  let s = 0, dive = false;
+  if (LEFT_KEYS.some((k) => G.held.has(k))) s -= 1;
+  if (RIGHT_KEYS.some((k) => G.held.has(k))) s += 1;
+  if (DIVE_KEYS.some((k) => G.held.has(k))) dive = true;
+  const now = performance.now();
+  let ts = 0;
+  for (const q of G.ptr.values()) {
+    if (q.side === 'L') ts = q.s;
+    else if (now - q.t0 >= 250) dive = true;
+  }
+  const flap = G.flapQ;
+  G.flapQ = false;
+  return { s: clamp(s + ts, -1, 1), dive, flap };
+}
+function anyStart() {
+  if (G.state === 'title') { newGame(); return; }
+  if ((G.state === 'over' || G.state === 'win') && G.endT > 0.8) newGame();
+}
+addEventListener('keydown', (e) => {
+  SND.init();
+  const k = e.code;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].indexOf(k) >= 0) e.preventDefault();
+  if (G.toast) G.toast = null;
+  if (G.state === 'title') { if (!e.repeat) newGame(); return; }
+  if (k === 'KeyM') { if (!e.repeat) SND.toggleMute(); return; }
+  if (G.state === 'over' || G.state === 'win') { if (!e.repeat && (k === 'Enter' || k === 'Space')) anyStart(); return; }
+  if (G.state === 'pause') { if (!e.repeat && (k === 'KeyP' || k === 'Escape' || k === 'Enter')) togglePause(); return; }
+  if (k === 'KeyP' || k === 'Escape') { if (!e.repeat) togglePause(); return; }
+  if (G.state !== 'play') return;
+  G.held.add(k);
+  if (!e.repeat) {
+    if (FLAP_KEYS.indexOf(k) >= 0) {
+      const perchedHere = G.w && G.w.c.st === PERCHED && G.bubble;
+      if (k === 'ArrowUp' && perchedHere) talk();   // up talks to a friend when one is beside you
+      else G.flapQ = true;
+    }
+    if (k === 'KeyE' && G.bubble) talk();
+  }
+});
+addEventListener('keyup', (e) => { G.held.delete(e.code); });
+addEventListener('blur', () => { G.held.clear(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && G.state === 'play') { G.state = 'pause'; G.flapQ = false; } });
+
+addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  SND.init();
+  if (G.state === 'title') { newGame(); return; }
+  const p = toLogical(e.clientX, e.clientY);
+  for (const b of G.btns) if (inRect(p, b)) { b.act(); return; }
+  if (G.state === 'over' || G.state === 'win') { anyStart(); return; }
+  if (G.state === 'pause') { togglePause(); return; }
+  if (G.state !== 'play' && G.state !== 'card') return;
+  if (G.toast) G.toast = null;
+  if (G.state === 'play' && inRect(p, pauseHit())) { togglePause(); return; }
+  if (G.state === 'play' && G.bubble && inRect(p, G.bubble)) { talk(); return; }
+  const side = e.clientX < VW / 2 ? 'L' : 'R';
+  if (side === 'R' && G.state === 'play') G.flapQ = true;   // flap on press; a hold past 0.25 s turns into a dive
+  G.ptr.set(e.pointerId, { side, x0: e.clientX, t0: performance.now(), s: 0 });
+});
+addEventListener('pointermove', (e) => {
+  const q = G.ptr.get(e.pointerId);
+  if (q && q.side === 'L') q.s = clamp((e.clientX - q.x0) / 60, -1, 1);
+});
+function pointerEnd(e) { G.ptr.delete(e.pointerId); }
+addEventListener('pointerup', pointerEnd);
+addEventListener('pointercancel', pointerEnd);
+addEventListener('resize', layout);
+
+// ==== 5. particles ====
+function spawnRing(x, y) { G.parts.push({ k: 'ring', x, y, t: 0, life: 0.35 }); }
+function spawnSpark(x, y, col, n) { for (let i = 0; i < n; i++) G.parts.push({ k: 'dot', x, y, vx: (Math.random() - 0.5) * 120, vy: (Math.random() - 0.7) * 120, life: 0.4, col }); }
+function spawnDrops(x, y) { for (let i = 0; i < 10; i++) G.parts.push({ k: 'dot', x, y, vx: (Math.random() - 0.5) * 90, vy: -Math.random() * 120, life: 0.6, col: '#bfe3f2' }); }
+function spawnText(x, y, s, col) { G.parts.push({ k: 'text', x, y, s, life: 0.9, col: col || '#f6f3ea' }); }
+function spawnScrap(x, y) { G.parts.push({ k: 'scrap', x, y, vx: -20 - Math.random() * 30, vy: (Math.random() - 0.5) * 30, life: 0.6, a: Math.random() * 6 }); }
+function shake(px) { G.shake = Math.max(G.shake, px); }
+function updateParts(dt) {
+  for (const p of G.parts) {
+    p.life -= dt;
+    if (p.vx !== undefined) { p.x += p.vx * dt; p.y += p.vy * dt; if (p.k === 'dot') p.vy += 260 * dt; }
+    if (p.k === 'text') p.y -= 14 * dt;
+    if (p.k === 'ring') p.t += dt;
+  }
+  G.parts = G.parts.filter((p) => p.life > 0);
+  if (G.parts.length > 200) G.parts.splice(0, G.parts.length - 200);
+}
+
+// ==== 6. update ====
+function update(dt) {
+  G.wob += dt;
+  G.shake = Math.max(0, G.shake - dt * 14);
+  if (G.toast) { G.toast.t -= dt; if (G.toast.t <= 0) G.toast = null; }
+  if (G.wingT > 0) G.wingT -= dt;
+  if (G.state === 'card') {
+    G.card -= dt;
+    camSnapStep(dt);
+    if (G.card <= 0) {
+      G.state = 'play'; if (REG[G.ri].hint) showToast(REG[G.ri].hint, 4.5);
+      const now = performance.now();
+      for (const q of G.ptr.values()) q.t0 = now;     // touches held over from the card count their dive hold from play start
+    }
+  } else if (G.state === 'play') {
+    if (G.hitstop > 0) { G.hitstop -= dt; }
+    else {
+      G.acc += dt;
+      while (G.acc >= DT && G.state === 'play') {
+        G.acc -= DT;
+        tick(G.w, readInput());
+        handleEvents();
+        if (G.w.dead) { gameOver(); break; }
+        if (G.w.won) { winRegion(); break; }
+        if (G.w.exit) { clearRegion(); break; }
+        if (G.hitstop > 0) { G.acc = 0; break; }
+      }
+    }
+    if (G.state === 'play') camSnapStep(dt);
+    // a short region-wide sound bed: wind by speed, rain while in a rain column
+    if (G.w && G.state === 'play') {
+      const c = G.w.c, speed = Math.abs(c.vx) + Math.abs(c.vy);
+      const air = c.st === FLYING ? clamp(speed / 260, 0, 0.22) : 0.02;
+      SND.setBeds(air, G.w.R.rain.length && inRain(G.w.R, c.x) ? 0.07 : 0);
+      if (c.st === FLYING && speed > 120 && Math.random() < 0.25) spawnScrap(c.x, c.y);
+    }
+  } else {
+    SND.setBeds(0, 0);
+  }
+  if (G.state === 'over' || G.state === 'win') G.endT += dt;
+  if (G.state === 'play' && G.w) {
+    const c = G.w.c;
+    if (c.st === PERCHED && G.w.R.perches[c.pi].friend && G.talked !== c.pi) {
+      const sx = c.x - G.cam.x, sy = c.y - G.cam.y;
+      G.bubble = { x: sx - 10, y: sy - 36, w: 20, h: 16 };
+    } else G.bubble = null;
+  } else G.bubble = null;
+  updateParts(dt);
+}
+function camSnapStep(dt) {
+  const t = camTarget();
+  const k = Math.min(1, dt * 6);
+  G.cam.x += (t.x - G.cam.x) * k;
+  G.cam.y += (t.y - G.cam.y) * k;
+}
+
+// ==== 7. rendering ====
+const mix = (a, b, t) => {
+  const pa = [parseInt(a.slice(1, 3), 16), parseInt(a.slice(3, 5), 16), parseInt(a.slice(5, 7), 16)];
+  const pb = [parseInt(b.slice(1, 3), 16), parseInt(b.slice(3, 5), 16), parseInt(b.slice(5, 7), 16)];
+  return 'rgb(' + pa.map((v, i) => Math.round(v + (pb[i] - v) * t)).join(',') + ')';
+};
+const hash = (n) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+
+function drawSky(pal, t) {
+  const g = ctx.createLinearGradient(0, 0, 0, LH);
+  g.addColorStop(0, pal.sky0); g.addColorStop(1, pal.sky1);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, LW, LH);
+  // far silhouettes, parallax 0.35
+  ctx.fillStyle = pal.far;
+  const ox = G.cam.x * 0.35;
+  for (let i = -1; i < 22; i++) {
+    const x = i * 46 - (ox % 46), h = 40 + hash(i + 3) * 70;
+    ctx.fillRect(x, LH - h - 20, 38, h + 20);
+  }
+}
+function drawTiles(w, t) {
+  const R = w.R, pal = R.pal, cx = G.cam.x, cy = G.cam.y;
+  const c0 = Math.max(0, Math.floor(cx / TS) - 1), c1 = Math.min(R.W - 1, Math.floor((cx + LW) / TS) + 1);
+  const r0 = Math.max(0, Math.floor(cy / TS) - 1), r1 = Math.min(R.H - 1, Math.floor((cy + LH) / TS) + 1);
+  const gotSet = w.got;
+  for (let r = r0; r <= r1; r++) {
+    const row = R.rows[r];
+    for (let c = c0; c <= c1; c++) {
+      const ch = row[c];
+      if (ch === ' ' || ch === 'R' || ch === 'C') continue;
+      const x = c * TS - cx, y = r * TS - cy;
+      switch (ch) {
+        case '#': {
+          ctx.fillStyle = pal.solid; ctx.fillRect(x, y, TS, TS);
+          if (r === 0 || R.rows[r - 1][c] === ' ' || R.rows[r - 1][c] === '.') { ctx.fillStyle = pal.solidHi; ctx.fillRect(x, y, TS, 3); }
+          if ((c * 31 + r * 17) % 11 === 0) { ctx.fillStyle = pal.solidDk; ctx.fillRect(x + 3, y + 7, 5, 3); }
+          break;
+        }
+        case 'P': case 'F': case 'G': {
+          ctx.fillStyle = pal.perch; ctx.fillRect(x, y + 3, TS, 5);
+          ctx.fillStyle = pal.perchDk; ctx.fillRect(x, y + 7, TS, 1);
+          break;
+        }
+        case 'p': {
+          ctx.fillStyle = pal.solid; ctx.fillRect(x, y, TS, TS);
+          ctx.fillStyle = pal.solidHi; ctx.fillRect(x + 2, y + 2, 3, 2); ctx.fillRect(x + 9, y + 8, 4, 2);
+          break;
+        }
+        case 'L': {
+          ctx.fillStyle = pal.solidDk; ctx.fillRect(x, y + 7, TS, 2);
+          if (c % 2 === 0) { ctx.fillStyle = c % 4 === 0 ? '#f2e6d6' : '#b9d6e6'; ctx.fillRect(x + 4, y + 9, 5, 6); }
+          break;
+        }
+        case '^': {
+          ctx.fillStyle = pal.solidDk;
+          ctx.beginPath(); ctx.moveTo(x, y + TS); ctx.lineTo(x + 8, y + 2); ctx.lineTo(x + 16, y + TS); ctx.fill();
+          break;
+        }
+        case '~': {
+          ctx.fillStyle = '#2f7aa0'; ctx.fillRect(x, y, TS, TS);
+          ctx.fillStyle = '#6fb7d6'; ctx.fillRect(x, y + 2 + Math.sin(t * 3 + c) * 1.2, TS, 2);
+          break;
+        }
+        case 'U': {
+          ctx.fillStyle = pal.vent; ctx.fillRect(x + 2, y + 10, 12, 6);
+          ctx.fillStyle = pal.solidDk; ctx.fillRect(x + 4, y + 12, 8, 2);
+          break;
+        }
+        case 'S': {
+          const on = ((w.t + R.vents.find((v) => v.c === c && v.r === r).ph) % V.ventPeriod) < V.ventPeriod / 2;
+          ctx.fillStyle = pal.vent; ctx.fillRect(x, y + 4, TS, 12);
+          ctx.fillStyle = on ? '#ffe4c4' : pal.solidDk; ctx.fillRect(x + 4, y + 2, 8, 3);
+          if (on) {
+            for (let k = 0; k < 10; k++) {
+              const py = y - k * TS - ((t * 30) % TS);
+              ctx.fillStyle = 'rgba(255,255,255,' + (0.22 - k * 0.018).toFixed(3) + ')';
+              ctx.beginPath(); ctx.arc(x + 8, py, 5 + k * 0.4, 0, Math.PI * 2); ctx.fill();
+            }
+          }
+          break;
+        }
+        case '<': case '>': {
+          ctx.fillStyle = 'rgba(255,255,255,0.35)';
+          const off = (t * 90) % 16, dir = ch === '>' ? 1 : -1;
+          for (let k = 0; k < 2; k++) {
+            const px = x + ((off + k * 8) % 16);
+            ctx.fillRect(px, y + 7, 4 * dir, 1); ctx.fillRect(px, y + 6, 1, 3);
+          }
+          break;
+        }
+        case 'O': {
+          const lx = x + 8, ly = y + 8;
+          ctx.fillStyle = 'rgba(255,207,115,0.10)';
+          ctx.beginPath(); ctx.arc(lx, ly, 46, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = pal.solidDk; ctx.lineWidth = 0.6; ctx.beginPath(); ctx.moveTo(lx, y - 14); ctx.lineTo(lx, ly - 6); ctx.stroke();
+          ctx.fillStyle = '#ffcf73'; ctx.fillRect(lx - 4, ly - 5, 8, 10);
+          ctx.fillStyle = '#fff1c9'; ctx.fillRect(lx - 2, ly - 3, 4, 6);
+          break;
+        }
+        case '$': {
+          if (w.got.indexOf(r * R.W + c) >= 0) break;
+          const bob = Math.sin(t * 2 + c) * 1;
+          ctx.fillStyle = '#b8322a'; ctx.beginPath(); ctx.arc(x + 8, y + 8 + bob, 5.5, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = '#f6e7d8'; ctx.fillRect(x + 5.5, y + 5.5 + bob, 5, 5);
+          break;
+        }
+        case '.': {
+          if (w.got.indexOf(r * R.W + c) >= 0) break;
+          ctx.fillStyle = '#f6b6c8';
+          ctx.save(); ctx.translate(x + 8, y + 8 + Math.sin(t * 2 + c * 0.7) * 1.5); ctx.rotate(c * 0.9 + t);
+          ctx.beginPath(); ctx.ellipse(0, 0, 3.2, 1.8, 0, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+          break;
+        }
+        case 'H': {
+          ctx.fillStyle = '#5a3f32'; ctx.fillRect(x, y, TS, TS);
+          ctx.fillStyle = '#ffcf73'; ctx.fillRect(x + 2, y + 2, TS - 4, TS - 4);
+          ctx.fillStyle = 'rgba(255,207,115,0.25)'; ctx.fillRect(x - 4, y - 4, TS + 8, TS + 8);
+          break;
+        }
+        default: break;
+      }
+    }
+  }
+  // updraft shimmer over every visible column cell
+  ctx.fillStyle = 'rgba(255,255,255,0.13)';
+  for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+    if (!R.upd[r * R.W + c]) continue;
+    const x = c * TS - cx, y = r * TS - cy + ((t * 40) % TS);
+    ctx.fillRect(x + 3, y, 2, 6); ctx.fillRect(x + 11, y - 8, 2, 6);
+  }
+  // thin tunnel wind marks are drawn above; perches get friends and the tortoise
+  for (const P of R.perches) {
+    if (P.c1 < c0 || P.c0 > c1 || P.r < r0 || P.r > r1) continue;
+    const x = P.cx - cx, y = P.top - cy;
+    if (P.friend) drawFriend(R.i, x, y, t);
+    if (P.gate) drawTortoise(x, y, t);
+  }
+}
+function drawFriend(ri, x, y, t) {
+  const bob = Math.sin(t * 2) * 0.6;
+  ctx.fillStyle = '#f6f3ea';
+  if (ri === 0) { // paper mouse
+    ctx.beginPath(); ctx.ellipse(x, y - 4 + bob, 5, 3.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x + 4, y - 8 + bob, 2.2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#c9c1ad'; ctx.beginPath(); ctx.arc(x + 4, y - 9 + bob, 1, 0, Math.PI * 2); ctx.fill();
+  } else if (ri === 1) { // paper frog
+    ctx.beginPath(); ctx.ellipse(x, y - 4 + bob, 6, 3.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#9bc39b'; ctx.beginPath(); ctx.arc(x - 3, y - 8 + bob, 1.6, 0, Math.PI * 2); ctx.arc(x + 3, y - 8 + bob, 1.6, 0, Math.PI * 2); ctx.fill();
+  } else if (ri === 2) { // paper fish
+    ctx.beginPath(); ctx.moveTo(x - 6, y - 4 + bob); ctx.lineTo(x + 2, y - 8 + bob); ctx.lineTo(x + 6, y - 4 + bob); ctx.lineTo(x + 2, y - 0.5 + bob); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(x - 6, y - 4 + bob); ctx.lineTo(x - 10, y - 8 + bob); ctx.lineTo(x - 10, y - 1 + bob); ctx.fill();
+  } else { // paper moth
+    ctx.beginPath(); ctx.ellipse(x - 4, y - 6 + bob, 3, 4, -0.4, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(x + 4, y - 6 + bob, 3, 4, 0.4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#7d7aa0'; ctx.fillRect(x - 0.5, y - 9 + bob, 1, 6);
+  }
+}
+function drawTortoise(x, y, t) {
+  ctx.fillStyle = '#8a6a3a';
+  ctx.beginPath(); ctx.ellipse(x, y - 4, 7, 4.5, 0, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = '#e9c98f'; ctx.fillRect(x - 6, y - 4, 12, 2);
+  ctx.fillStyle = '#6b4e2a'; ctx.fillRect(x - 6, y - 2, 2, 2); ctx.fillRect(x + 4, y - 2, 2, 2);
+  ctx.fillStyle = '#2b2a33'; ctx.fillRect(x + 6, y - 6 + Math.sin(t) * 0.4, 2, 2);
+}
+// seconds until the next gust starts (the countdown pip)
+function nextGustIn(w) {
+  const P = V.gustPeriod;
+  const k = Math.max(0, Math.ceil((w.t - w.gph) / P));
+  let T = w.gph + k * P;
+  if (T <= w.t) T += P;
+  return T - w.t;
+}
+// Gust telegraph (screen space): a countdown pip, then in the warn second a tinted screen-edge band, 44 dark streaks
+// 24 px long and pulsing chevrons; in the blast, heavier streaks and five chevrons.
+function drawGust(w, t) {
+  const g = gustAt(w);
+  const frac = clamp(nextGustIn(w) / V.gustPeriod, 0, 1);
+  ctx.lineWidth = 2.5; ctx.strokeStyle = 'rgba(246,243,234,0.2)';
+  ctx.beginPath(); ctx.arc(LW - 15, 34, 6, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = g && g.warn ? '#ff9a6b' : '#f6c8a8';
+  ctx.beginPath(); ctx.arc(LW - 15, 34, 6, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (1 - frac)); ctx.stroke();
+  if (!g) return;
+  const down = g.sign > 0, d = down ? 1 : -1;
+  if (g.warn) {
+    ctx.fillStyle = 'rgba(138,75,58,0.25)';
+    ctx.fillRect(0, 0, LW, 14); ctx.fillRect(0, LH - 14, LW, 14); ctx.fillRect(0, 0, 14, LH); ctx.fillRect(LW - 14, 0, 14, LH);
+  }
+  const n = g.warn ? 44 : 70, len = g.warn ? 24 : 34, speed = g.warn ? 420 : 720;
+  ctx.strokeStyle = g.warn ? 'rgba(70,30,22,0.6)' : 'rgba(60,24,18,0.85)';
+  ctx.lineWidth = g.warn ? 1.5 : 2.4;
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const x = hash(i * 3.1) * LW;
+    const y = (((hash(i * 7.7) * LH + t * speed * d) % LH) + LH) % LH;
+    ctx.moveTo(x, y); ctx.lineTo(x - 3, y + d * len);
+  }
+  ctx.stroke();
+  const pulse = 0.5 + 0.5 * Math.sin(t * (g.warn ? 9 : 16));
+  ctx.strokeStyle = 'rgba(255,190,160,' + (g.warn ? 0.45 + 0.35 * pulse : 0.9).toFixed(3) + ')';
+  ctx.lineWidth = g.warn ? 3 : 4;
+  const cols = g.warn ? [LW * 0.3, LW * 0.5, LW * 0.7] : [LW * 0.2, LW * 0.35, LW * 0.5, LW * 0.65, LW * 0.8];
+  const y = LH * 0.5 + d * pulse * 10;
+  for (const x of cols) {
+    ctx.beginPath(); ctx.moveTo(x - 14, y - 7 * d); ctx.lineTo(x, y + 7 * d); ctx.lineTo(x + 14, y - 7 * d); ctx.stroke();
+  }
+}
+function drawRain(w, t) {
+  const R = w.R, cy = G.cam.y, cx = G.cam.x;
+  ctx.strokeStyle = 'rgba(168,198,216,0.55)'; ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  for (const [a, b] of R.rain) {
+    if (b < cx || a > cx + LW) continue;
+    const n = Math.round((b - a) / 3);
+    for (let i = 0; i < n; i++) {
+      const x = a + hash(i * 1.7 + a) * (b - a) - cx;
+      const y = ((hash(i * 4.3 + a * 0.1) * 400 + t * 340) % (R.H * TS)) - cy;
+      if (y < -12 || y > LH) continue;
+      ctx.moveTo(x, y); ctx.lineTo(x - 3, y + 8);
+    }
+  }
+  ctx.stroke();
+}
+function drawPebbles(w, t) {
+  const R = w.R, cx = G.cam.x, cy = G.cam.y;
+  for (let i = 0; i < R.ledges.length; i++) {
+    const L = R.ledges[i], pc = w.pcd[i];
+    if (pc > 0 && pc <= V.pebbleShadow) {
+      const sx = L.c * TS + 8 - cx, sy = L.land * TS - cy;
+      ctx.fillStyle = 'rgba(20,16,20,' + (0.15 + 0.35 * (1 - pc / V.pebbleShadow)).toFixed(3) + ')';
+      ctx.beginPath(); ctx.ellipse(sx, sy, 9, 2.5, 0, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  ctx.fillStyle = '#8f7f6f';
+  for (const p of w.peb) { ctx.beginPath(); ctx.arc(p.x - cx, p.y - cy, 3, 0, Math.PI * 2); ctx.fill(); }
+}
+function drawCrows(w, t) {
+  const cx = G.cam.x, cy = G.cam.y;
+  for (const o of w.crows) {
+    const x = o.x - cx, y = o.y - cy;
+    const bob = o.st === ROOST ? Math.sin(t * 3 + o.hx) * 0.6 : (o.st === TELE ? Math.sin(t * 30) * 1.2 : 0);
+    ctx.fillStyle = o.st === DIVE ? '#3a2a2e' : '#2b2a33';
+    ctx.beginPath(); ctx.ellipse(x, y + bob, 6, 4, o.st === DIVE ? 0.9 : 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#2b2a33'; ctx.beginPath(); ctx.arc(x + 5, y - 2 + bob, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = o.st === TELE || o.st === DIVE ? '#ff5a4a' : '#e8c26a';
+    ctx.fillRect(x + 6, y - 3 + bob, 1.5, 1.5);
+    ctx.fillStyle = '#e8c26a'; ctx.beginPath(); ctx.moveTo(x + 7.5, y - 1.5 + bob); ctx.lineTo(x + 10, y - 1 + bob); ctx.lineTo(x + 7.5, y - 0.2 + bob); ctx.fill();
+    if (o.st === TELE) { ctx.strokeStyle = 'rgba(255,90,74,0.6)'; ctx.beginPath(); ctx.arc(x, y, 12 + Math.sin(t * 20) * 1, 0, Math.PI * 2); ctx.stroke(); }
+  }
+}
+function drawCrane(x, y, dir, soak, st, dive, flapT) {
+  const k = 1.35;
+  ctx.save(); ctx.translate(x, y); ctx.scale(dir * k, k);
+  const sog = clamp(soak / 100, 0, 1);
+  const lift = flapT > 0 ? -3 - 4 * (flapT / 0.22) : 0;
+  let wy = st === PERCHED ? 1 : dive ? 1.5 : -2 + lift + (sog * 2);
+  const body = mix('#f6f3ea', '#9db4c8', sog);
+  ctx.fillStyle = mix('#e4dccb', '#8ea6ba', sog);
+  ctx.beginPath(); ctx.moveTo(-1, 0); ctx.lineTo(-5, wy - 2); ctx.lineTo(3, -1); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = body;
+  ctx.beginPath(); ctx.moveTo(7, 0); ctx.lineTo(-5, -3); ctx.lineTo(-4, 0); ctx.lineTo(-5, 3); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(0, 0.5); ctx.lineTo(-6, wy); ctx.lineTo(2, 1); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#c9c1ad'; ctx.lineWidth = 0.35;
+  ctx.beginPath(); ctx.moveTo(-4, 0); ctx.lineTo(5, 0); ctx.moveTo(0, -1); ctx.lineTo(2, 1); ctx.stroke();
+  ctx.restore();
+}
+function drawWorld(w, t) {
+  const R = w.R;
+  drawSky(R.pal, t);
+  drawTiles(w, t);
+  drawCrows(w, t);
+  drawPebbles(w, t);
+  if (R.rain.length && R.rainCol) drawRain(w, t);
+  if (R.gusts) drawGust(w, t);
+  const c = w.c, cx = G.cam.x, cy = G.cam.y;
+  // particles (world space)
+  for (const p of G.parts) {
+    const px = p.x - cx, py = p.y - cy;
+    if (p.k === 'ring') {
+      ctx.strokeStyle = 'rgba(255,255,255,' + (1 - p.t / p.life).toFixed(3) + ')'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(px, py, 6 + p.t * 40, 0, Math.PI * 2); ctx.stroke();
+    } else if (p.k === 'dot') {
+      ctx.fillStyle = p.col; ctx.globalAlpha = clamp(p.life / 0.4, 0, 1);
+      ctx.fillRect(px - 1, py - 1, 2, 2); ctx.globalAlpha = 1;
+    } else if (p.k === 'scrap') {
+      ctx.fillStyle = '#f6f3ea'; ctx.globalAlpha = clamp(p.life / 0.6, 0, 1);
+      ctx.save(); ctx.translate(px, py); ctx.rotate(p.a + G.wob * 4); ctx.fillRect(-2, -1, 4, 2); ctx.restore(); ctx.globalAlpha = 1;
+    } else if (p.k === 'text') {
+      ctx.fillStyle = p.col; ctx.font = F('bold 9px sans-serif'); ctx.textAlign = 'center';
+      ctx.globalAlpha = clamp(p.life / 0.5, 0, 1); ctx.fillText(p.s, px, py); ctx.globalAlpha = 1; ctx.textAlign = 'left';
+    }
+  }
+  drawCrane(c.x - cx, c.y - cy, c.dir, c.soak, c.st, c.st === FLYING && inputDive(), G.wingT);
+}
+function inputDive() { return DIVE_KEYS.some((k) => G.held.has(k)) || [...G.ptr.values()].some((q) => q.side === 'R' && performance.now() - q.t0 >= 250); }
+
+function drawHUD(w) {
+  const c = w.c;
+  // creases: small crane icons
+  for (let i = 0; i < V.creaseMax; i++) {
+    const x = 10 + i * 12, y = 12;
+    ctx.fillStyle = i < c.creases ? '#f6f3ea' : 'rgba(246,243,234,0.18)';
+    ctx.beginPath(); ctx.moveTo(x + 4, y - 3); ctx.lineTo(x - 3, y + 2); ctx.lineTo(x + 1, y + 2); ctx.closePath(); ctx.fill();
+  }
+  // flap pips
+  for (let i = 0; i < V.flapMax; i++) {
+    ctx.fillStyle = i < c.flaps ? '#ffd58a' : 'rgba(255,213,138,0.18)';
+    ctx.beginPath(); ctx.arc(14 + i * 9, 25, 3, 0, Math.PI * 2); ctx.fill();
+  }
+  // soak meter
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(8, 31, 62, 5);
+  ctx.fillStyle = c.soak > 60 ? '#5ea0d8' : '#8cc0e6'; ctx.fillRect(8, 31, 62 * clamp(c.soak / 100, 0, 1), 5);
+  // seals and score, top-right
+  ctx.textAlign = 'right';
+  ctx.font = F('bold 9px sans-serif'); ctx.fillStyle = '#f6f3ea';
+  ctx.fillText('Seals ' + w.seals + '/3   Score ' + w.score, LW - 30, 17);
+  ctx.textAlign = 'left';
+  // pause button
+  const pb = G.pauseBtn;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(pb.x, pb.y, pb.w, pb.h);
+  ctx.fillStyle = '#f6f3ea'; ctx.fillRect(pb.x + 5, pb.y + 4, 3, 10); ctx.fillRect(pb.x + 10, pb.y + 4, 3, 10);
+  // region name
+  ctx.textAlign = 'center'; ctx.font = F('8px sans-serif'); ctx.fillStyle = 'rgba(246,243,234,0.7)';
+  ctx.fillText(REG[G.ri].numeral + '  ' + REG[G.ri].name, LW / 2, 14);
+  ctx.textAlign = 'left';
+}
+function drawToast() {
+  if (!G.toast) return;
+  const text = G.toast.text;
+  ctx.font = F('10px sans-serif');
+  const words = text.split(' '), lines = [''];
+  for (const wd of words) {
+    const test = lines[lines.length - 1] ? lines[lines.length - 1] + ' ' + wd : wd;
+    if (ctx.measureText(test).width > 380 && lines[lines.length - 1]) lines.push(wd); else lines[lines.length - 1] = test;
+  }
+  const h = 12 + lines.length * 13, y = LH - h - 8, x = LW / 2 - 200;
+  ctx.fillStyle = 'rgba(20,18,26,0.82)'; ctx.fillRect(x, y, 400, h);
+  ctx.fillStyle = '#f6f3ea'; ctx.textAlign = 'center';
+  lines.forEach((ln, i) => ctx.fillText(ln, LW / 2, y + 17 + i * 13));
+  ctx.textAlign = 'left';
+}
+function drawBubble() {
+  const b = G.bubble;
+  if (!b || G.state !== 'play') return;
+  ctx.fillStyle = 'rgba(246,243,234,0.95)'; ctx.fillRect(b.x, b.y, b.w, b.h);
+  ctx.fillStyle = '#2b2a33'; ctx.beginPath(); ctx.moveTo(b.x + b.w / 2 - 4, b.y + b.h - 1); ctx.lineTo(b.x + b.w / 2 + 4, b.y + b.h - 1); ctx.lineTo(b.x + b.w / 2, b.y + b.h + 3); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(b.x + b.w / 2, b.y + 4); ctx.lineTo(b.x + b.w / 2 + 5, b.y + b.h - 4); ctx.lineTo(b.x + b.w / 2 - 5, b.y + b.h - 4); ctx.closePath(); ctx.fill();
+}
+function button(label, x, y, w, h) {
+  ctx.fillStyle = '#f6f3ea'; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = '#2b2a33'; ctx.font = F('bold 11px sans-serif'); ctx.textAlign = 'center';
+  ctx.fillText(label, x + w / 2, y + h / 2 + 4); ctx.textAlign = 'left';
+}
+function panel(y, h) { ctx.fillStyle = 'rgba(14,12,20,0.78)'; ctx.fillRect(LW / 2 - 170, y, 340, h); }
+function drawTitle(t) {
+  const pal = REG[0].pal;
+  drawSky(pal, t);
+  ctx.fillStyle = pal.solid;
+  for (let i = 0; i < 12; i++) { const h = 20 + hash(i + 1) * 30; ctx.fillRect(i * 44 - 4, LH - h, 44, h); }
+  ctx.fillStyle = 'rgba(14,12,20,0.55)'; ctx.fillRect(0, 0, LW, LH);
+  drawCrane(LW / 2, 80 + Math.sin(t * 2) * 4, 1, 0, FLYING, false, Math.max(0, Math.sin(t * 2 * Math.PI * 0.5) > 0.9 ? 0.2 : 0));
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#f6f3ea'; ctx.font = F('bold 30px serif'); ctx.fillText('Foldwing', LW / 2, 46);
+  ctx.font = F('10px sans-serif'); ctx.fillStyle = 'rgba(246,243,234,0.8)';
+  ctx.fillText('A paper crane rides the air home. Glide, flap, read the updrafts.', LW / 2, 104);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(14,12,20,0.7)'; ctx.fillRect(LW / 2 - 200, 116, 400, 98);
+  ctx.fillStyle = '#f6f3ea'; ctx.font = F('9.5px sans-serif'); ctx.textAlign = 'center';
+  ctx.fillText('Keys: → / D speed up   ← / A ease off (hold to turn round)   Space / ↑ / W / Z flap', LW / 2, 132);
+  ctx.fillText('↓ / S / X dive   ↑ or E talk on a perch   P / Esc pause   M mute', LW / 2, 146);
+  ctx.fillText('Touch: drag the left half to speed or slow.  Tap the right half to flap.', LW / 2, 162);
+  ctx.fillText('Hold the right half to dive.  Tap a ▲ bubble to talk.', LW / 2, 176);
+  ctx.fillText('Creases are your lives. Soak makes you heavy. Lanterns dry you.', LW / 2, 194);
+  ctx.textAlign = 'left';
+  if (Math.floor(t * 2) % 2 === 0) { ctx.textAlign = 'center'; ctx.fillStyle = '#ffd58a'; ctx.font = F('bold 12px sans-serif'); ctx.fillText('Press any key / tap to start', LW / 2, 236); ctx.textAlign = 'left'; }
+  ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(246,243,234,0.7)'; ctx.font = F('10px sans-serif');
+  ctx.fillText('Best ' + G.best, LW / 2, 256); ctx.textAlign = 'left';
+}
+function fmtTime(s) { s = Math.floor(s); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
+function drawEnd(win) {
+  // on a win the carry already holds the finished region; on a torn crane it is the run so far
+  const cr = G.carry, w = G.w;
+  const T = win ? cr : { score: w.score, seals: cr.seals + w.seals, petals: cr.petals + w.petals, time: cr.time + w.t };
+  panel(56, 170);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#f6f3ea'; ctx.font = F('bold 28px serif');
+  ctx.fillText(win ? 'Home.' : 'Torn', LW / 2, 98);
+  ctx.font = F('11px sans-serif');
+  const lines = [
+    'Seals ' + T.seals + ' / 12', 'Petals ' + T.petals,
+    'Time ' + fmtTime(T.time), 'Score ' + T.score,
+    'Best ' + G.best,
+  ];
+  lines.forEach((ln, i) => ctx.fillText(ln, LW / 2, 124 + i * 16));
+  ctx.textAlign = 'left';
+  button('Play again', LW / 2 - 60, 196, 120, 28);
+  if (G.endT > 0.8 && Math.floor(G.endT * 2) % 2 === 0) { ctx.fillStyle = 'rgba(246,243,234,0.7)'; ctx.font = F('9px sans-serif'); ctx.textAlign = 'center'; ctx.fillText('Enter or tap', LW / 2, 240); ctx.textAlign = 'left'; }
+}
+function drawOverlay() {
+  G.btns = [];
+  if (G.state === 'over' || G.state === 'win') G.btns = [{ x: LW / 2 - 60, y: 196, w: 120, h: 28, act: newGame }];
+  if (G.state === 'title') { drawTitle(G.wob); return; }
+  if (G.state === 'card') {
+    const a = clamp(G.card / 1.6, 0, 1);
+    ctx.fillStyle = 'rgba(14,12,20,' + (0.35 + 0.35 * (1 - a)).toFixed(3) + ')'; ctx.fillRect(0, 0, LW, LH);
+    ctx.globalAlpha = Math.min(1, (1.6 - G.card) * 3) * a + 0.0;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#f6f3ea'; ctx.font = F('bold 26px serif');
+    ctx.fillText(REG[G.ri].numeral + ' — ' + REG[G.ri].name, LW / 2, LH / 2 - 6);
+    ctx.font = F('10px sans-serif'); ctx.fillStyle = 'rgba(246,243,234,0.8)';
+    ctx.fillText('Seal ' + G.w.seals + ' of 3 in this region.  Creases ' + G.w.c.creases, LW / 2, LH / 2 + 14);
+    ctx.textAlign = 'left'; ctx.globalAlpha = 1;
+    return;
+  }
+  if (G.state === 'pause') {
+    ctx.fillStyle = 'rgba(14,12,20,0.5)'; ctx.fillRect(0, 0, LW, LH);
+    panel(84, 102);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#f6f3ea'; ctx.font = F('bold 18px serif'); ctx.fillText('Paused', LW / 2, 108);
+    ctx.font = F('9px sans-serif'); ctx.fillStyle = 'rgba(246,243,234,0.7)'; ctx.fillText('P / Esc to resume', LW / 2, 122); ctx.textAlign = 'left';
+    const r1 = { x: LW / 2 - 60, y: 130, w: 120, h: 24, act: togglePause }, r2 = { x: LW / 2 - 60, y: 162, w: 120, h: 24, act: newGame };
+    G.btns = [r1, r2];
+    button('Resume', r1.x, r1.y, r1.w, r1.h); button('Restart', r2.x, r2.y, r2.w, r2.h);
+    return;
+  }
+  if (G.state === 'over') { drawEnd(false); return; }
+  if (G.state === 'win') { drawEnd(true); return; }
+}
+function render() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = '#14131a'; ctx.fillRect(0, 0, VW, VH);
+  ctx.setTransform(DPR * SCALE, 0, 0, DPR * SCALE, DPR * OX, DPR * OY);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, 0, LW, LH); ctx.clip();
+  if (G.state === 'title') {
+    drawOverlay();
+  } else if (G.w) {
+    const sx = G.shake > 0 ? (Math.random() - 0.5) * G.shake : 0, sy = G.shake > 0 ? (Math.random() - 0.5) * G.shake : 0;
+    ctx.save(); ctx.translate(sx, sy);
+    drawWorld(G.w, G.wob);
+    ctx.restore();
+    if (G.state !== 'card') drawBubble();
+    if (G.state === 'play' || G.state === 'pause' || G.state === 'card') drawHUD(G.w);
+    drawToast();
+    drawOverlay();
+  }
+  ctx.restore();
+  // a faint half-screen divider and icons for 3 s after the first touch
+  if (G.touched && G.state === 'play') {
+    const age = performance.now() - G.touched;
+    if (age < 3000) {
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      ctx.globalAlpha = 0.18 * (1 - age / 3000); ctx.strokeStyle = '#f6f3ea'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(VW / 2, 0); ctx.lineTo(VW / 2, VH); ctx.stroke();
+      ctx.fillStyle = '#f6f3ea'; ctx.font = F('12px sans-serif'); ctx.textAlign = 'center';
+      ctx.fillText('drag', VW * 0.25, VH - 24); ctx.fillText('flap / hold to dive', VW * 0.75, VH - 24);
+      ctx.globalAlpha = 1; ctx.textAlign = 'left';
+    }
+  }
+}
+
+// ==== 8. loop, state for the smoke test and the route check seam ====
+addEventListener('pointerdown', () => { if (!G.touched) G.touched = performance.now(); }, { once: false });
+function syncGame() {
+  const w = G.w;
+  window.__game.state = G.state;
+  window.__game.score = w ? w.score : 0;
+  window.__game.region = G.ri + 1;
+  window.__game.seals = w ? w.seals : 0;
+  window.__game.crane = w ? { x: w.c.x, y: w.c.y, vx: w.c.vx, vy: w.c.vy, soak: w.c.soak, flaps: w.c.flaps, creases: w.c.creases } : null;
+}
+window.__game = {
+  state: 'title', score: 0, region: 1, seals: 0, crane: null,
+  // test seam: jump to a region at (tx, ty) in logical px and fly there (no perch)
+  debug: {
+    warp(region, tx, ty) {
+      if (!G.w || G.state === 'title') newGame();
+      startRegion(region - 1);
+      const c = G.w.c;
+      c.st = FLYING; c.x = tx; c.y = ty; c.vx = 0; c.vy = 0;
+      G.state = 'play'; G.card = 0; G.cam = camTarget(true);
+    },
+    setSoak(v) { if (G.w) G.w.c.soak = clamp(v, 0, 100); },
+    setSeals(n) { if (G.w) G.w.seals = n; },
+    setCreases(n) { if (G.w) G.w.c.creases = n; },
+  },
+};
+let lastT = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  update(dt);
+  render();
+  syncGame();
+  requestAnimationFrame(frame);
+}
+layout();
+G.wob = 0;
+requestAnimationFrame(frame);
+
+</script>
+</body>
+</html>
