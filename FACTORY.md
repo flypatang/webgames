@@ -33,6 +33,9 @@ The orchestrator never writes game code. The reviewer never edits files.
 
 - Balance claims need evidence: a seeded, deterministic harness (call the update function directly with a seeded RNG) and ≥ 20 runs per configuration. A handful of real-time bot runs proves nothing. Before blaming the game, check whether a bot's strategy is just weak: prefer a competent planner (search/lookahead on the deterministic sim, used as an upper bound) over a simple heuristic, and never retune the game to fit a weak bot.
 
+- Hand-built levels need proof that their features matter. Run a feature-ablation check with the planner: remove each signature mechanic (updrafts, lanterns, vents, air pockets, …) and show that at least one main-path leg breaks or gets clearly harder. A mechanic the planner ignores is decoration. Measure path lengths with a real pathfinder (Dijkstra over passable tiles), not straight-line estimates. Check the margin, too: if the planner only passes with a huge search budget, add slack for humans. The level must still fail when that feature is removed.
+- Item-gated maps also need a reachability check with real jump arcs (simulated from the game's constants), plus a touch-only playthrough of every required traversal (ladders, drop-throughs).
+
 ## Quality bar (the reviewer judges this)
 - Clear goal within 5 seconds, a satisfying core loop, and difficulty that ramps.
 - Juice: screen shake/particles/tweens/sound on key events.

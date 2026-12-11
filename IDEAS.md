@@ -20,3 +20,6 @@ Check this before pitching so concepts and genres stay varied.
 - pulse-garden: the results-screen plants are limited by the lane-width clamp (the 1.9× scale has little visible effect); consider a wider results layout.
 - pulse-garden: a hold released during pause is dropped on resume (acceptable; could keep it until a re-press).
 - candle-crypt: the pause overlay's Resume button uses full-width parentheses （P / Esc）; switch to ASCII.
+- bramble-post: the tower hop from row 18 to row 14 is still tight; widen it again if players complain. Wasps are gentle overall.
+- deepwell: the Library L2→T3 leg is 23 s, slightly under its 25 s target. Five risky relics, two of them at about 60 s round trip.
+- foldwing: the region II bonus seals at (142,9) and (96,27) have no reliable onward route at a modest planner beam. Collecting one may cost a crease.
