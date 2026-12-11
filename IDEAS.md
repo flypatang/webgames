@@ -12,7 +12,7 @@ Check this before pitching so concepts and genres stay varied.
 | 7 | drift-lines | Drift Lines | top-down racing | seeded tracks, drift fills boost, ghost | shipped |
 | 8 | soot-sprite | Soot Sprite | vertical platformer | wall-jump climber vs rising embers | shipped |
 | 9 | bramble-post | Bramble Post | side-scrolling adventure | courier quest chain, tools gate the valley | shipped |
-| 10 | foldwing | Foldwing | side-scrolling gliding adventure | paper crane: flaps, updrafts, rain soak | building |
+| 10 | foldwing | Foldwing | side-scrolling gliding adventure | paper crane: flaps, updrafts, rain soak | shipped |
 | 11 | deepwell | Deepwell | side-scrolling underwater adventure | dark temple, sonar ping wakes hunters, O₂ | shipped |
 
 ## Backlog (minor follow-ups)
