@@ -14,7 +14,7 @@ Check this before pitching so concepts and genres stay varied.
 | 9 | bramble-post | Bramble Post | side-scrolling adventure | courier quest chain, tools gate the valley | shipped |
 | 10 | foldwing | Foldwing | side-scrolling gliding adventure | paper crane: flaps, updrafts, rain soak | shipped |
 | 11 | deepwell | Deepwell | side-scrolling underwater adventure | dark temple, sonar ping wakes hunters, O₂ | shipped |
-| 12 | graze-engine | Graze Engine | vertical shmup | graze bullets for Heat, Overdrive converts bullets to shards | building |
+| 12 | graze-engine | Graze Engine | vertical shmup | graze bullets for Heat, Overdrive converts bullets to shards | shipped |
 | 13 | pebble-links | Pebble Links | mini golf | 9 hand-built physics holes, slopes/log/windmill/teleport | building |
 | 14 | night-noodles | Night Noodles | time management / cooking | noodle cart: pots, broth, toppings, patience, upgrades | shipped |
 
