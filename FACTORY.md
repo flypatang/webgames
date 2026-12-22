@@ -36,6 +36,10 @@ The orchestrator never writes game code. The reviewer never edits files.
 - Hand-built levels need proof that their features matter. Run a feature-ablation check with the planner: remove each signature mechanic (updrafts, lanterns, vents, air pockets, …) and show that at least one main-path leg breaks or gets clearly harder. A mechanic the planner ignores is decoration. Measure path lengths with a real pathfinder (Dijkstra over passable tiles), not straight-line estimates. Check the margin, too: if the planner only passes with a huge search budget, add slack for humans. The level must still fail when that feature is removed.
 - Item-gated maps also need a reachability check with real jump arcs (simulated from the game's constants), plus a touch-only playthrough of every required traversal (ladders, drop-throughs).
 
+- Tune difficulty against a **human-model bot**, not the planner. Use the same planner with a reaction delay, a short lookahead, a tap/aim rate cap and input noise (aim/power/timing jitter, mis-taps). The full planner is only an upper bound: a skilled player's ceiling. Tuning to a planner's 50 % clear rate makes a game nearly impossible for people.
+- Scoring planners must actually pursue the scoring mechanic. Check that beam pruning or shaping terms don't hide it. A "mechanic doesn't pay" result can be a bot defect, and the reviewer should test a variant that hunts the mechanic before the game is changed.
+- Harness results must be written to raw per-run files (JSONL). The orchestrator recomputes the acceptance numbers from those files rather than trusting a typed-up summary table.
+
 ## Quality bar (the reviewer judges this)
 - Clear goal within 5 seconds, a satisfying core loop, and difficulty that ramps.
 - Juice: screen shake/particles/tweens/sound on key events.
