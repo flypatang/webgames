@@ -40,12 +40,12 @@ While aiming, show a dotted **guide line** for the first 60 px of the predicted 
 | 2 | Mossy Bowl | 3 | the cup in a bowl: the slopes funnel inward but a hard shot rolls through and up |
 | 3 | Sand Spit | 3 | a narrow fairway between sand traps; a bank shot skips the sand |
 | 4 | Beaver Dam | 3 | a moving log across the only gap (period 3 s) |
-| 5 | Hollow Log | 2 | a teleport from a dead end to a ledge near the cup |
+| 5 | Hollow Log | 3 | a teleport from a dead end to a ledge near the cup |
 | 6 | Reed Windmill | 3 | windmill blades at 1.2 rad/s guarding a tunnel |
 | 7 | River Run | 4 | conveyor currents + water on both sides |
 | 8 | Bumper Burrow | 3 | 5 bumpers; a chaotic shortcut vs a safe long way |
 | 9 | Top of the Falls | 4 | combines slopes, a log and water; the cup is on a plateau reachable by a ramp |
-Total par 27. **Max strokes per hole: par + 4**. After that the ball is placed in the cup with "picked up" (score par + 4).
+Total par 28 (Hollow Log was raised from par 2 to 3 after human-model testing). **Max strokes per hole: par + 4**. After that the ball is placed in the cup with "picked up" (score par + 4).
 
 ## Scoring
 - A strokes scorecard with the per-hole result vs par (eagle/birdie/par/bogey labels), and the total vs par.
