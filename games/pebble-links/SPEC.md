@@ -37,7 +37,7 @@ While aiming, show a dotted **guide line** for the first 60 px of the predicted 
 | # | Name | Par | Feature focus |
 |---|---|---|---|
 | 1 | First Pebble | 2 | flat, one bank shot to teach walls |
-| 2 | Mossy Bowl | 3 | the cup in a bowl: the slopes funnel inward but a hard shot rolls through and up |
+| 2 | Mossy Bowl | 2 | the cup in an open bowl: a shelf wall and a bumper block the direct tee line, so you position first, then roll in through the south door; the slopes funnel inward |
 | 3 | Sand Spit | 3 | a narrow fairway between sand traps; a bank shot skips the sand |
 | 4 | Beaver Dam | 3 | a moving log across the only gap (period 3 s) |
 | 5 | Hollow Log | 3 | a teleport from a dead end to a ledge near the cup |
@@ -45,7 +45,7 @@ While aiming, show a dotted **guide line** for the first 60 px of the predicted 
 | 7 | River Run | 4 | conveyor currents + water on both sides |
 | 8 | Bumper Burrow | 3 | 5 bumpers; a chaotic shortcut vs a safe long way |
 | 9 | Top of the Falls | 4 | combines slopes, a log and water; the cup is on a plateau reachable by a ramp |
-Total par 28 (Hollow Log was raised from par 2 to 3 after human-model testing). **Max strokes per hole: par + 4**. After that the ball is placed in the cup with "picked up" (score par + 4).
+Total par 27 (Hollow Log was raised from par 2 to 3 and Mossy Bowl lowered from 3 to 2 after human-model testing). A ball still rolling 12 s into a shot is damped to a stop. **Max strokes per hole: par + 4**. After that the ball is placed in the cup with "picked up" (score par + 4).
 
 ## Scoring
 - A strokes scorecard with the per-hole result vs par (eagle/birdie/par/bogey labels), and the total vs par.
