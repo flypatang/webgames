@@ -15,7 +15,7 @@ Check this before pitching so concepts and genres stay varied.
 | 10 | foldwing | Foldwing | side-scrolling gliding adventure | paper crane: flaps, updrafts, rain soak | shipped |
 | 11 | deepwell | Deepwell | side-scrolling underwater adventure | dark temple, sonar ping wakes hunters, O₂ | shipped |
 | 12 | graze-engine | Graze Engine | vertical shmup | graze bullets for Heat, Overdrive converts bullets to shards | shipped |
-| 13 | pebble-links | Pebble Links | mini golf | 9 hand-built physics holes, slopes/log/windmill/teleport | building |
+| 13 | pebble-links | Pebble Links | mini golf | 9 hand-built physics holes, slopes/log/windmill/teleport | shipped |
 | 14 | night-noodles | Night Noodles | time management / cooking | noodle cart: pots, broth, toppings, patience, upgrades | shipped |
 
 ## Backlog (minor follow-ups)
